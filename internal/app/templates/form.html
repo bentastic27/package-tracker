@@ -1,0 +1,40 @@
+{{define "title"}}{{.Heading}} · Package Tracker{{end}}
+{{define "content"}}
+<div class="container-sm form-narrow">
+  <h1 class="h3 mb-4">{{.Heading}}</h1>
+
+  {{with index .Errors "general"}}
+  <div class="alert alert-danger" role="alert">{{.}}</div>
+  {{end}}
+
+  <form method="post" action="{{.Action}}" novalidate>
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+
+    <div class="mb-3">
+      <label for="provider" class="form-label">Provider</label>
+      <select class="form-select{{if index .Errors "provider"}} is-invalid{{end}}" id="provider" name="provider" required>
+        {{$selected := .Tracking.Provider}}
+        {{range .Providers}}
+        <option value="{{.}}"{{if eq . $selected}} selected{{end}}>{{.Label}}</option>
+        {{end}}
+      </select>
+      {{with index .Errors "provider"}}<div class="invalid-feedback">{{.}}</div>{{end}}
+    </div>
+
+    <div class="mb-3">
+      <label for="tracking_id" class="form-label">Tracking ID</label>
+      <input type="text" class="form-control{{if index .Errors "tracking_id"}} is-invalid{{end}}" id="tracking_id" name="tracking_id" value="{{.Tracking.ID}}" maxlength="128" autocomplete="off" required>
+      {{with index .Errors "tracking_id"}}<div class="invalid-feedback">{{.}}</div>{{end}}
+    </div>
+
+    <div class="mb-3">
+      <label for="description" class="form-label">Description</label>
+      <input type="text" class="form-control{{if index .Errors "description"}} is-invalid{{end}}" id="description" name="description" value="{{.Tracking.Description}}" maxlength="500" required>
+      {{with index .Errors "description"}}<div class="invalid-feedback">{{.}}</div>{{end}}
+    </div>
+
+    <button type="submit" class="btn btn-primary">{{.SubmitLabel}}</button>
+    <a href="/" class="btn btn-danger">Cancel</a>
+  </form>
+</div>
+{{end}}

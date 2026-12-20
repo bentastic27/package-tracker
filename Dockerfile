@@ -1,19 +1,30 @@
-FROM python:3.14-slim AS parent
-ENV PYTHONUNBUFFERED=true
-WORKDIR /app
+# syntax=docker/dockerfile:1
 
-COPY requirements.txt .
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
+WORKDIR /src
 
-RUN pip install -r requirements.txt
+COPY go.mod go.sum ./
+RUN go mod download
 
-COPY app.py .
-COPY templates templates
+COPY cmd ./cmd
+COPY internal ./internal
 
-RUN groupadd --gid 1000 appuser && \
-  useradd --uid 1000 --gid 1000 -M appuser -s /sbin/nologin -d /app && \
-  chown 1000.1000 /app
+ARG TARGETOS=linux
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+  go build -trimpath -ldflags="-s -w" -o /out/package-tracker ./cmd/package-tracker \
+  && mkdir -p /out/data
 
+FROM scratch
+
+COPY --from=build /out/package-tracker /package-tracker
+COPY --from=build --chown=65532:65532 /out/data /data
+
+ENV PORT=8000 \
+  DB_PATH=/data/package-tracker.db
+USER 65532:65532
 
 EXPOSE 8000
-
-ENTRYPOINT ["gunicorn", "app:app", "--bind", "0.0.0.0:8000"]
+VOLUME ["/data"]
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/package-tracker"]

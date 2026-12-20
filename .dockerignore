@@ -1,0 +1,10 @@
+.git
+.github
+.cache
+bin
+data
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
