@@ -1,0 +1,28 @@
+name: package-tracker
+
+services:
+  app:
+    build:
+      context: .
+    image: package-tracker:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
+    environment:
+      DB_PATH: /data/package-tracker.db
+      CSRF_SECRET_KEY: "${CSRF_SECRET_KEY:?Set CSRF_SECRET_KEY in .env}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+    volumes:
+      - package-tracker-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+
+volumes:
+  package-tracker-data:
+    name: ${DATA_VOLUME:-package-tracker-data}

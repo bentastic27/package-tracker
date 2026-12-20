@@ -1,0 +1,19 @@
+body {
+  min-height: 100vh;
+}
+
+.form-narrow {
+  max-width: 36rem;
+}
+
+.tracking-id {
+  overflow-wrap: anywhere;
+}
+
+.card .btn + .btn {
+  margin-left: 0.25rem;
+}
+
+.modal-footer form {
+  margin: 0;
+}

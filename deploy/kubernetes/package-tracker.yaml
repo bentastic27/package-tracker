@@ -1,0 +1,130 @@
+# Single-replica SQLite deployment example.
+#
+# Create the namespace and CSRF secret first (see README), then apply this file.
+# The Recreate strategy makes the old pod release the ReadWriteOnce volume before
+# its replacement starts. A StatefulSet is unnecessary at one replica: it adds
+# stable identity and per-pod volume templates without helping SQLite, which
+# must not have multiple writers. Use a shared database before scaling out.
+
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: package-tracker-data
+  namespace: package-tracker
+  labels:
+    app.kubernetes.io/name: package-tracker
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  # Uses the cluster's default StorageClass. Add storageClassName here if the
+  # cluster has no default or needs block storage with a specific class.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: package-tracker
+  namespace: package-tracker
+  labels:
+    app.kubernetes.io/name: package-tracker
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: package-tracker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: package-tracker
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: package-tracker
+          # Pin an immutable release tag for production deployments.
+          image: bentastic27/package-tracker:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          env:
+            - name: DB_PATH
+              value: /data/package-tracker.db
+            - name: COOKIE_SECURE
+              value: "false" # Set to "true" once an HTTPS Ingress is in front.
+            - name: TMPDIR
+              value: /tmp
+            - name: CSRF_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: package-tracker-secret
+                  key: csrf-secret
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: package-tracker-data
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: package-tracker
+  namespace: package-tracker
+  labels:
+    app.kubernetes.io/name: package-tracker
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: package-tracker
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

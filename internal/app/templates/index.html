@@ -1,0 +1,50 @@
+{{define "title"}}Trackings · Package Tracker{{end}}
+{{define "content"}}
+{{if .Trackings}}
+<div class="row row-cols-1 row-cols-md-3 g-4">
+  {{range .Trackings}}
+  <div class="col">
+    <div class="card h-100">
+      <div class="card-body">
+        <h5 class="card-title">{{.Description}}</h5>
+        <h6 class="card-subtitle mb-2 text-body-secondary">{{.Provider.Label}}</h6>
+        <p class="card-text tracking-id">{{.ID}}</p>
+        {{if .Provider.TrackingURL .ID}}
+        <a href="{{.Provider.TrackingURL .ID}}" class="btn btn-primary btn-sm" target="_blank" rel="noopener noreferrer">{{.Provider.Label}}</a>
+        {{end}}
+        <a href="/edit/{{pathEscape .ID}}" class="btn btn-secondary btn-sm">Edit</a>
+        <button type="button" class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#deleteModal" data-bs-tracking-id="{{.ID}}" data-bs-description="{{.Description}}" data-bs-provider="{{.Provider.Label}}">Delete</button>
+      </div>
+    </div>
+  </div>
+  {{end}}
+</div>
+{{else}}
+<div class="text-center py-5">
+  <h1 class="h3">No packages tracked yet</h1>
+  <p class="text-body-secondary">Add a tracking number to keep it in one place.</p>
+  <a class="btn btn-primary" href="/add">Add a tracking</a>
+</div>
+{{end}}
+
+<div class="modal fade" id="deleteModal" tabindex="-1" aria-labelledby="deleteModalLabel" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h1 class="modal-title fs-5" id="deleteModalLabel">Delete tracking?</h1>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <p class="mb-0"></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+        <form method="post" action="" data-delete-form>
+          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+          <button type="submit" class="btn btn-danger">Delete</button>
+        </form>
+      </div>
+    </div>
+  </div>
+</div>
+{{end}}

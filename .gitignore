@@ -1,3 +1,17 @@
-__pycache__
-.venv
+# Local build/test caches and binaries
+.cache/
+bin/
+
+# Runtime data
+data/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!.env.example
+
+# Files left behind by the old Python implementation
+.venv/
+__pycache__/
 stuff.py
