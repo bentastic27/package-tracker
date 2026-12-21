@@ -15,7 +15,8 @@ import (
 	"time"
 
 	"github.com/bentastic27/package-tracker/internal/tracker"
-	_ "modernc.org/sqlite"
+	sqlitedriver "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -88,6 +89,9 @@ func dataSourceName(path string) string {
 	} {
 		query.Add("_pragma", pragma)
 	}
+	// Acquire the write lock when a transaction begins rather than on its first
+	// write. That makes SQLite's busy_timeout apply to the lock upgrade too.
+	query.Set("_txlock", "immediate")
 
 	if path == ":memory:" {
 		// Every store gets a private named in-memory database. This keeps tests
@@ -186,29 +190,15 @@ func (s *Store) Create(ctx context.Context, tracking tracker.Tracking) error {
 		tracking.LastChecked = tracking.LastChecked.UTC()
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin create tracking: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	exists, err := trackingExists(ctx, tx, tracking.ID)
-	if err != nil {
-		return err
-	}
-	if exists {
-		return fmt.Errorf("%w: %q", tracker.ErrAlreadyExists, tracking.ID)
-	}
-
-	if _, err := tx.ExecContext(ctx, `
+	if _, err := s.db.ExecContext(ctx, `
 INSERT INTO trackings (id, provider, description, last_checked)
 VALUES (?, ?, ?, ?)`,
 		tracking.ID, tracking.Provider, tracking.Description, tracking.LastChecked.Format(timeFormat),
 	); err != nil {
+		if isDuplicateIDError(err) {
+			return fmt.Errorf("%w: %q", tracker.ErrAlreadyExists, tracking.ID)
+		}
 		return fmt.Errorf("create tracking: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit create tracking: %w", err)
 	}
 	return nil
 }
@@ -222,58 +212,24 @@ func (s *Store) Update(ctx context.Context, originalID string, tracking tracker.
 	}
 	tracking.LastChecked = time.Now().UTC()
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin update tracking: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if originalID == tracking.ID {
-		result, err := tx.ExecContext(ctx, `
+	result, err := s.db.ExecContext(ctx, `
 UPDATE trackings
-SET provider = ?, description = ?, last_checked = ?
+SET id = ?, provider = ?, description = ?, last_checked = ?
 WHERE id = ?`,
-			tracking.Provider, tracking.Description, tracking.LastChecked.Format(timeFormat), tracking.ID,
-		)
-		if err != nil {
-			return fmt.Errorf("update tracking: %w", err)
-		}
-		affected, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("check updated tracking: %w", err)
-		}
-		if affected == 0 {
-			return fmt.Errorf("%w: %q", tracker.ErrNotFound, originalID)
-		}
-	} else {
-		exists, err := trackingExists(ctx, tx, originalID)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			return fmt.Errorf("%w: %q", tracker.ErrNotFound, originalID)
-		}
-		exists, err = trackingExists(ctx, tx, tracking.ID)
-		if err != nil {
-			return err
-		}
-		if exists {
+		tracking.ID, tracking.Provider, tracking.Description, tracking.LastChecked.Format(timeFormat), originalID,
+	)
+	if err != nil {
+		if isDuplicateIDError(err) {
 			return fmt.Errorf("%w: %q", tracker.ErrAlreadyExists, tracking.ID)
 		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM trackings WHERE id = ?", originalID); err != nil {
-			return fmt.Errorf("delete renamed tracking: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO trackings (id, provider, description, last_checked)
-VALUES (?, ?, ?, ?)`,
-			tracking.ID, tracking.Provider, tracking.Description, tracking.LastChecked.Format(timeFormat),
-		); err != nil {
-			return fmt.Errorf("insert renamed tracking: %w", err)
-		}
+		return fmt.Errorf("update tracking: %w", err)
 	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit update tracking: %w", err)
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check updated tracking: %w", err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("%w: %q", tracker.ErrNotFound, originalID)
 	}
 	return nil
 }
@@ -290,6 +246,15 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 	}
 	if affected == 0 {
 		return fmt.Errorf("%w: %q", tracker.ErrNotFound, id)
+	}
+	return nil
+}
+
+// Ping verifies that the database can execute a lightweight query.
+func (s *Store) Ping(ctx context.Context) error {
+	var one int
+	if err := s.db.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil {
+		return fmt.Errorf("ping sqlite: %w", err)
 	}
 	return nil
 }
@@ -322,25 +287,21 @@ func scanTracking(row rowScanner) (tracker.Tracking, error) {
 	return tracking, nil
 }
 
-type rowQuerier interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-func trackingExists(ctx context.Context, queryer rowQuerier, id string) (bool, error) {
-	var one int
-	err := queryer.QueryRowContext(ctx, "SELECT 1 FROM trackings WHERE id = ?", id).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("check tracking %q: %w", id, err)
-	}
-	return true, nil
-}
-
 func validate(tracking tracker.Tracking) error {
 	if errs := tracking.Validate(); len(errs) > 0 {
 		return fmt.Errorf("invalid tracking: %w", errs)
 	}
 	return nil
+}
+
+// isDuplicateIDError reports whether err is SQLite's primary-key collision for
+// the trackings.id column. Reading the extended result code avoids parsing the
+// driver's human-readable error message.
+func isDuplicateIDError(err error) bool {
+	var sqliteErr *sqlitedriver.Error
+	if !errors.As(err, &sqliteErr) {
+		return false
+	}
+	code := sqliteErr.Code()
+	return code == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY || code == sqlite3.SQLITE_CONSTRAINT_UNIQUE
 }

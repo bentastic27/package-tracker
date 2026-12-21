@@ -1,11 +1,12 @@
 // Package tracker contains the package-tracking domain model and storage
-// contract shared by the web application and the migration command.
+// contract shared by the web application.
 package tracker
 
 import (
 	"context"
 	"errors"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -46,7 +47,27 @@ type Tracking struct {
 type FieldErrors map[string]string
 
 func (e FieldErrors) Error() string {
-	return "tracking validation failed"
+	if len(e) == 0 {
+		return "tracking validation failed"
+	}
+
+	fields := make([]string, 0, len(e))
+	for field := range e {
+		fields = append(fields, field)
+	}
+	sort.Strings(fields)
+
+	var message strings.Builder
+	message.WriteString("tracking validation failed: ")
+	for i, field := range fields {
+		if i > 0 {
+			message.WriteString("; ")
+		}
+		message.WriteString(field)
+		message.WriteString(": ")
+		message.WriteString(e[field])
+	}
+	return message.String()
 }
 
 // Normalize trims accidental surrounding whitespace without hiding internal
@@ -129,5 +150,6 @@ type Store interface {
 	Create(ctx context.Context, tracking Tracking) error
 	Update(ctx context.Context, originalID string, tracking Tracking) error
 	Delete(ctx context.Context, id string) error
+	Ping(ctx context.Context) error
 	Close() error
 }

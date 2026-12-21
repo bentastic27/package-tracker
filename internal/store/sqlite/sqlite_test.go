@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -200,6 +201,84 @@ func TestStoreConcurrentCreateHasOneWinner(t *testing.T) {
 	}
 	if len(trackings) != 1 {
 		t.Fatalf("len(List()) after concurrent creates = %d, want 1", len(trackings))
+	}
+}
+
+func TestDataSourceNameUsesImmediateTransactions(t *testing.T) {
+	for _, path := range []string{"/tmp/package-tracker.db", ":memory:"} {
+		dsn := dataSourceName(path)
+		if !strings.Contains(dsn, "_txlock=immediate") {
+			t.Errorf("dataSourceName(%q) = %q, want _txlock=immediate", path, dsn)
+		}
+	}
+}
+
+func TestStoreWaitsForConcurrentExternalWriter(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "shared.db")
+
+	first, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(path): %v", err)
+	}
+	defer first.Close()
+	second, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(path) again: %v", err)
+	}
+	defer second.Close()
+
+	tx, err := first.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx(): %v", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO trackings (id, provider, description, last_checked)
+VALUES (?, ?, ?, ?)`,
+		"LOCKER", tracker.ProviderUSPS, "Holds the write lock", time.Now().UTC().Format(timeFormat),
+	); err != nil {
+		t.Fatalf("insert while holding lock: %v", err)
+	}
+
+	result := make(chan error, 1)
+	go func() {
+		result <- second.Create(ctx, tracker.Tracking{
+			ID: "WAITER", Provider: tracker.ProviderUPS, Description: "Waits for the writer",
+		})
+	}()
+
+	select {
+	case err := <-result:
+		t.Fatalf("Create returned while another connection held the write lock: %v", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback(): %v", err)
+	}
+
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("Create after the lock was released: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Create did not finish after the write lock was released")
+	}
+
+	got, err := first.Get(ctx, "WAITER")
+	if err != nil {
+		t.Fatalf("Get(WAITER): %v", err)
+	}
+	if got.Description != "Waits for the writer" {
+		t.Fatalf("Get(WAITER) = %+v", got)
+	}
+}
+
+func TestStorePing(t *testing.T) {
+	store := openTestStore(t)
+	if err := store.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping(): %v", err)
 	}
 }
 

@@ -3,13 +3,12 @@
 A small, self-contained parcel-tracking app written in Go. It keeps a list of
 tracking numbers and links each one to the carrier's tracking page.
 
-The Go rewrite replaces Flask, Jinja, gunicorn, and the required Valkey service
-with one statically linked binary. Templates and Bootstrap assets are embedded
-in the binary, and trackings live in an embedded SQLite database.
+It ships as one statically linked binary. Templates and Bootstrap assets are
+embedded in the binary, and trackings live in an embedded SQLite database.
 
 ## Run it
 
-Requires Go 1.23 or newer.
+Requires Go 1.27.5 or newer.
 
 ```sh
 go run ./cmd/package-tracker
@@ -22,7 +21,7 @@ Open <http://localhost:8000>.
 | `DB_PATH` | `data/package-tracker.db` | SQLite database file; its directory is created automatically. |
 | `LISTEN_ADDR` | `:<PORT>` | Full listen address. Use this to bind to a specific interface. |
 | `PORT` | `8000` | Port used when `LISTEN_ADDR` is not set. |
-| `CSRF_SECRET_KEY` | random per start | Signs CSRF tokens. Set a stable random value in production. The old Flask value can be reused. |
+| `CSRF_SECRET_KEY` | random per start | Signs CSRF tokens. Set a stable random value in production. |
 | `COOKIE_SECURE` | `false` | Set to `true` when the app is served over HTTPS so the CSRF cookie gets the `Secure` attribute. |
 
 CSRF tokens must validate across app processes. If a shared database later
@@ -89,6 +88,10 @@ production. It uses the cluster's default StorageClass, and the PVC needs a
 filesystem that supports `ReadWriteOnce` access. Set `COOKIE_SECURE` to `"true"`
 in the Deployment once HTTPS terminates in front of the Service.
 
+The readiness probe calls `/readyz`, which checks that SQLite responds. The
+liveness probe calls `/healthz`, which does not touch the database. Neither
+probe sets a CSRF cookie or writes an access-log entry.
+
 **Why not a StatefulSet?** With exactly one replica, a Deployment is simpler and
 provides everything needed here. A StatefulSet's stable network identity and
 per-pod volume templates help stateful clusters of replicas, not a single SQLite
@@ -109,11 +112,6 @@ stripped Linux binary is about 12 MB; the scratch container image is under
 
 The other reasonable options:
 
-- **Valkey/Redis (the old backend):** a good fit when several app replicas or
-  other services need shared, frequently changing state. Here it added a
-  container and service dependency for a handful of small records. If the app
-  becomes multi-instance later, Redis remains the smallest migration from the
-  old design.
 - **PostgreSQL:** the better choice when there are many concurrent writers,
   multiple app instances need shared storage, or queries/access control grow
   beyond a simple list. That operational overhead is not justified yet.
@@ -126,25 +124,6 @@ Persistence is behind `tracker.Store` in
 that interface, so a future backend does not require rewriting the web layer.
 SQLite is intentionally the only backend wired into this build rather than
 keeping two production configurations that would both need testing.
-
-## Migrating existing Valkey data
-
-The original app stored each tracking in a Valkey/Redis hash keyed by tracking
-ID. The importer copies that shape into SQLite, is safe to run repeatedly, and
-never deletes or modifies source keys.
-
-```sh
-go run ./cmd/migrate-valkey \
-  -host 127.0.0.1 -port 6379 \
-  -db data/package-tracker.db
-```
-
-`VALKEY_HOST`, `VALKEY_PORT`, and `DB_PATH` are used as defaults for `-host`,
-`-port`, and `-db`. The source database number can be selected with `-valkey-db`
-(default `0`). Existing SQLite rows are left alone and reported as already
-present; invalid or unreadable source records are reported and make the command
-exit non-zero. Once the new app has been checked, the old Valkey service and
-data can be retired separately.
 
 ## Behavior notes
 
@@ -161,6 +140,8 @@ changes:
   response includes basic security headers.
 - The list is sorted case-insensitively by description with the tracking ID as
   a stable tie-breaker.
+- Tracking IDs are passed as query parameters on edit and delete routes, so IDs
+  containing `/`, `.`, or `..` work even behind proxies that normalize URL paths.
 
 `last_checked` is preserved in the SQLite schema as an RFC 3339 UTC timestamp,
 though it is not shown in the current UI.
@@ -175,16 +156,15 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
   -o bin/package-tracker ./cmd/package-tracker
 ```
 
-The test suite covers SQLite persistence and ordering, validation, the CRUD
-handlers, CSRF enforcement, static assets, and the Valkey importer (using an
-in-memory Redis test server).
+The test suite covers SQLite persistence, concurrency, and ordering, validation,
+the CRUD handlers, CSRF enforcement, caching, the health probes, and static
+assets.
 
 ### Layout
 
 | Path | Responsibility |
 | --- | --- |
 | `cmd/package-tracker` | Configuration, process lifecycle, HTTP server startup. |
-| `cmd/migrate-valkey` | One-time, idempotent Valkey/Redis to SQLite importer. |
 | `internal/app` | Handlers, CSRF, middleware, embedded HTML/CSS/JS/Bootstrap. |
 | `internal/tracker` | Domain model, validation, provider URLs, storage interface. |
 | `internal/store/sqlite` | SQLite schema and `tracker.Store` implementation. |

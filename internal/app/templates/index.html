@@ -12,7 +12,7 @@
         {{if .Provider.TrackingURL .ID}}
         <a href="{{.Provider.TrackingURL .ID}}" class="btn btn-primary btn-sm" target="_blank" rel="noopener noreferrer">{{.Provider.Label}}</a>
         {{end}}
-        <a href="/edit/{{pathEscape .ID}}" class="btn btn-secondary btn-sm">Edit</a>
+        <a href="/edit?id={{queryEscape .ID}}" class="btn btn-secondary btn-sm">Edit</a>
         <button type="button" class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#deleteModal" data-bs-tracking-id="{{.ID}}" data-bs-description="{{.Description}}" data-bs-provider="{{.Provider.Label}}">Delete</button>
       </div>
     </div>
