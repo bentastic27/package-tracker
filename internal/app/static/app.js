@@ -19,6 +19,6 @@
     modal.querySelector(".modal-title").textContent = `Delete ${description}?`;
     modal.querySelector(".modal-body p").textContent = `${provider} ${trackingID}`;
     modal.querySelector("[data-delete-form]").action =
-      `/delete/${encodeURIComponent(trackingID)}`;
+      `/delete?id=${encodeURIComponent(trackingID)}`;
   });
 })();

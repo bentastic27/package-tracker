@@ -3,6 +3,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -23,9 +24,10 @@ import (
 )
 
 const (
-	csrfCookieName = "package_tracker_csrf"
-	csrfFieldName  = "csrf_token"
-	maxFormBytes   = 64 << 10
+	csrfCookieName   = "package_tracker_csrf"
+	csrfFieldName    = "csrf_token"
+	maxFormBytes     = 64 << 10
+	readinessTimeout = 2 * time.Second
 )
 
 //go:embed templates/*.html static/*
@@ -95,7 +97,7 @@ func New(store tracker.Store, options Options) (*Server, error) {
 
 func parsePage(name string) (*template.Template, error) {
 	parsed, err := template.New("base.html").
-		Funcs(template.FuncMap{"pathEscape": url.PathEscape}).
+		Funcs(template.FuncMap{"queryEscape": url.QueryEscape}).
 		ParseFS(embeddedAssets, "templates/base.html", "templates/"+name+".html")
 	if err != nil {
 		return nil, fmt.Errorf("app: parse %s page: %w", name, err)
@@ -109,9 +111,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.index)
 	mux.HandleFunc("GET /add", s.addForm)
 	mux.HandleFunc("POST /add", s.create)
-	mux.HandleFunc("GET /edit/{id}", s.editForm)
-	mux.HandleFunc("POST /edit/{id}", s.update)
-	mux.HandleFunc("POST /delete/{id}", s.delete)
+	mux.HandleFunc("GET /edit", s.editForm)
+	mux.HandleFunc("POST /edit", s.update)
+	mux.HandleFunc("POST /delete", s.delete)
+	mux.HandleFunc("GET /healthz", s.healthz)
+	mux.HandleFunc("GET /readyz", s.readyz)
 
 	staticHandler := http.StripPrefix("/static/", http.FileServer(http.FS(s.staticFS)))
 	mux.Handle("GET /static/{file}", cacheStatic(staticHandler))
@@ -171,7 +175,11 @@ func (s *Server) addForm(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) editForm(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		http.NotFound(w, r)
+		return
+	}
 	tracking, err := s.store.Get(r.Context(), id)
 	if errors.Is(err, tracker.ErrNotFound) {
 		http.NotFound(w, r)
@@ -212,7 +220,11 @@ func (s *Server) update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	originalID := r.PathValue("id")
+	originalID := r.URL.Query().Get("id")
+	if originalID == "" {
+		http.NotFound(w, r)
+		return
+	}
 	tracking := trackingFromForm(r)
 	if errs := tracking.Validate(); len(errs) > 0 {
 		s.renderForm(w, r, originalID, tracking, errs, http.StatusUnprocessableEntity)
@@ -238,7 +250,12 @@ func (s *Server) delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := s.store.Delete(r.Context(), r.PathValue("id"))
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		http.NotFound(w, r)
+		return
+	}
+	err := s.store.Delete(r.Context(), id)
 	if errors.Is(err, tracker.ErrNotFound) {
 		http.NotFound(w, r)
 		return
@@ -248,6 +265,27 @@ func (s *Server) delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/?notice=deleted", http.StatusSeeOther)
+}
+
+func (s *Server) healthz(w http.ResponseWriter, _ *http.Request) {
+	writeProbeOK(w)
+}
+
+func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), readinessTimeout)
+	defer cancel()
+	if err := s.store.Ping(ctx); err != nil {
+		s.logger.Warn("readiness check failed", "error", err)
+		http.Error(w, "not ready", http.StatusServiceUnavailable)
+		return
+	}
+	writeProbeOK(w)
+}
+
+func writeProbeOK(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ok\n"))
 }
 
 func trackingFromForm(r *http.Request) tracker.Tracking {
@@ -272,9 +310,14 @@ func (s *Server) renderForm(
 		return
 	}
 
+	section := "add"
+	if originalID != "" {
+		section = "edit"
+	}
+
 	page := formPage{
 		pageMeta: pageMeta{
-			Section: "form",
+			Section: section,
 			CSRF:    token,
 		},
 		Heading:     "Add Tracking",
@@ -287,7 +330,7 @@ func (s *Server) renderForm(
 	if originalID != "" {
 		page.Heading = "Edit Tracking"
 		page.SubmitLabel = "Save Changes"
-		page.Action = "/edit/" + url.PathEscape(originalID)
+		page.Action = "/edit?id=" + url.QueryEscape(originalID)
 	}
 	s.render(w, status, "form", page)
 }
@@ -390,6 +433,9 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		headers.Set("Referrer-Policy", "same-origin")
 		headers.Set("X-Content-Type-Options", "nosniff")
 		headers.Set("X-Frame-Options", "DENY")
+		// Responses may contain per-session CSRF tokens or set a CSRF cookie.
+		// cacheStatic overrides this for successfully served static assets.
+		headers.Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -412,6 +458,12 @@ func (s *Server) recoverPanic(next http.Handler) http.Handler {
 
 func (s *Server) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Kubernetes probes would otherwise generate thousands of log lines a day.
+		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		started := time.Now()
 		response := &statusWriter{ResponseWriter: w}
 		next.ServeHTTP(response, r)
@@ -454,7 +506,35 @@ func (w *statusWriter) Unwrap() http.ResponseWriter {
 
 func cacheStatic(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "public, max-age=3600")
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(&staticCacheWriter{ResponseWriter: w}, r)
 	})
+}
+
+// staticCacheWriter adds a public cache header only to successful static
+// responses. Missing files must not be cached by proxies as if they existed.
+type staticCacheWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *staticCacheWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	if (status >= http.StatusOK && status < http.StatusMultipleChoices) || status == http.StatusNotModified {
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *staticCacheWriter) Write(body []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(body)
+}
+
+func (w *staticCacheWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }

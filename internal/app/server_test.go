@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/bentastic27/package-tracker/internal/app"
@@ -100,6 +101,14 @@ func (a *testApp) csrf(path string) string {
 	return match[1]
 }
 
+func editPath(id string) string {
+	return "/edit?id=" + url.QueryEscape(id)
+}
+
+func deletePath(id string) string {
+	return "/delete?id=" + url.QueryEscape(id)
+}
+
 func (a *testApp) create(tracking tracker.Tracking) {
 	a.t.Helper()
 	if err := a.store.Create(context.Background(), tracking); err != nil {
@@ -123,15 +132,26 @@ func TestIndexAndStaticAssets(t *testing.T) {
 	if got := headers.Get("X-Frame-Options"); got != "DENY" {
 		t.Fatalf("X-Frame-Options = %q, want DENY", got)
 	}
+	if got := headers.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control on index = %q, want no-store", got)
+	}
 
 	for _, path := range []string{"/static/app.js", "/static/app.css", "/static/bootstrap.min.css", "/static/bootstrap.min.js", "/static/favicon.svg"} {
 		status, body, headers := instance.request(http.MethodGet, path, nil)
 		if status != http.StatusOK || body == "" {
 			t.Errorf("GET %s = %d, %d bytes; want 200 and non-empty", path, status, len(body))
 		}
-		if got := headers.Get("Cache-Control"); got == "" {
-			t.Errorf("GET %s has no Cache-Control header", path)
+		if got := headers.Get("Cache-Control"); got != "public, max-age=3600" {
+			t.Errorf("GET %s Cache-Control = %q, want public, max-age=3600", path, got)
 		}
+	}
+
+	status, _, headers = instance.request(http.MethodGet, "/static/missing.js", nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("GET missing static file = %d, want 404", status)
+	}
+	if got := headers.Get("Cache-Control"); strings.Contains(got, "public") {
+		t.Fatalf("missing static file Cache-Control = %q, must not be publicly cacheable", got)
 	}
 }
 
@@ -220,13 +240,13 @@ func TestEditRenameDuplicateAndMissing(t *testing.T) {
 	instance.create(tracker.Tracking{ID: "OLD ID", Provider: tracker.ProviderUSPS, Description: "Old description"})
 	instance.create(tracker.Tracking{ID: "EXISTING", Provider: tracker.ProviderUPS, Description: "Existing"})
 
-	token := instance.csrf("/edit/OLD%20ID")
-	status, body, _ := instance.request(http.MethodGet, "/edit/OLD%20ID", nil)
+	token := instance.csrf(editPath("OLD ID"))
+	status, body, _ := instance.request(http.MethodGet, editPath("OLD ID"), nil)
 	if status != http.StatusOK || !strings.Contains(body, `value="Old description"`) {
 		t.Fatalf("GET edit form = %d, body does not contain current description", status)
 	}
 
-	status, body, headers := instance.request(http.MethodPost, "/edit/OLD%20ID", url.Values{
+	status, body, headers := instance.request(http.MethodPost, editPath("OLD ID"), url.Values{
 		"csrf_token":  {token},
 		"provider":    {"fedex"},
 		"tracking_id": {"NEW/ID"},
@@ -246,15 +266,15 @@ func TestEditRenameDuplicateAndMissing(t *testing.T) {
 		t.Fatalf("Get(new ID) after rename = %+v", got)
 	}
 
-	// IDs are opaque text: an encoded slash must round-trip through the edit
-	// route rather than becoming a path separator.
-	status, body, _ = instance.request(http.MethodGet, "/edit/NEW%2FID", nil)
+	// IDs are opaque text: a slash must round-trip through the edit route
+	// rather than becoming a path separator.
+	status, body, _ = instance.request(http.MethodGet, editPath("NEW/ID"), nil)
 	if status != http.StatusOK || !strings.Contains(body, `value="NEW/ID"`) {
 		t.Fatalf("GET edit form for an ID containing a slash = %d, body = %s", status, body)
 	}
-	token = instance.csrf("/edit/NEW%2FID")
+	token = instance.csrf(editPath("NEW/ID"))
 
-	status, body, _ = instance.request(http.MethodPost, "/edit/NEW%2FID", url.Values{
+	status, body, _ = instance.request(http.MethodPost, editPath("NEW/ID"), url.Values{
 		"csrf_token":  {token},
 		"provider":    {"fedex"},
 		"tracking_id": {"EXISTING"},
@@ -267,9 +287,13 @@ func TestEditRenameDuplicateAndMissing(t *testing.T) {
 		t.Fatalf("failed rename changed the original: %+v, %v", got, err)
 	}
 
-	status, _, _ = instance.request(http.MethodGet, "/edit/missing", nil)
+	status, _, _ = instance.request(http.MethodGet, editPath("missing"), nil)
 	if status != http.StatusNotFound {
 		t.Fatalf("GET missing edit form status = %d, want 404", status)
+	}
+	status, _, _ = instance.request(http.MethodGet, "/edit", nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("GET edit form without an ID status = %d, want 404", status)
 	}
 }
 
@@ -278,21 +302,21 @@ func TestDeleteRequiresPostAndCSRF(t *testing.T) {
 	instance.create(tracker.Tracking{ID: "DELETE ME", Provider: tracker.ProviderUSPS, Description: "Delete me"})
 
 	token := instance.csrf("/")
-	deletePath := "/delete/DELETE%20ME"
+	deleteTarget := deletePath("DELETE ME")
 
-	status, _, _ := instance.request(http.MethodPost, deletePath, url.Values{
+	status, _, _ := instance.request(http.MethodPost, deleteTarget, url.Values{
 		"provider": {"usps"},
 	})
 	if status != http.StatusForbidden {
 		t.Fatalf("delete without CSRF status = %d, want 403", status)
 	}
-	status, _, _ = instance.request(http.MethodPost, deletePath, url.Values{
+	status, _, _ = instance.request(http.MethodPost, deleteTarget, url.Values{
 		"csrf_token": {strings.Repeat("0", 64)},
 	})
 	if status != http.StatusForbidden {
 		t.Fatalf("delete with wrong CSRF status = %d, want 403", status)
 	}
-	status, _, _ = instance.request(http.MethodGet, deletePath, nil)
+	status, _, _ = instance.request(http.MethodGet, deleteTarget, nil)
 	if status != http.StatusMethodNotAllowed {
 		t.Fatalf("GET delete status = %d, want 405", status)
 	}
@@ -300,7 +324,7 @@ func TestDeleteRequiresPostAndCSRF(t *testing.T) {
 		t.Fatalf("delete request without a valid POST removed the item: %v", err)
 	}
 
-	status, body, headers := instance.request(http.MethodPost, deletePath, url.Values{
+	status, body, headers := instance.request(http.MethodPost, deleteTarget, url.Values{
 		"csrf_token": {token},
 	})
 	if status != http.StatusSeeOther || headers.Get("Location") != "/?notice=deleted" {
@@ -310,10 +334,218 @@ func TestDeleteRequiresPostAndCSRF(t *testing.T) {
 		t.Fatalf("deleted item still exists: %v", err)
 	}
 
-	status, _, _ = instance.request(http.MethodPost, deletePath, url.Values{
+	status, _, _ = instance.request(http.MethodPost, deleteTarget, url.Values{
 		"csrf_token": {token},
 	})
 	if status != http.StatusNotFound {
 		t.Fatalf("deleting a missing item status = %d, want 404", status)
+	}
+}
+
+func TestNavigationHighlightsAddOnlyOnAddPage(t *testing.T) {
+	instance := newTestApp(t)
+	instance.create(tracker.Tracking{
+		ID: "NAV", Provider: tracker.ProviderUSPS, Description: "Navigation",
+	})
+
+	const (
+		activeAdd     = `<a class="nav-link active" href="/add" aria-current="page">Add</a>`
+		inactiveAdd   = `<a class="nav-link" href="/add">Add</a>`
+		inactiveIndex = `<a class="nav-link" href="/">Trackings</a>`
+	)
+
+	status, body, headers := instance.request(http.MethodGet, "/add", nil)
+	if status != http.StatusOK || !strings.Contains(body, activeAdd) {
+		t.Fatalf("GET /add status = %d, body does not mark Add as the current page", status)
+	}
+	if got := headers.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control on add form = %q, want no-store", got)
+	}
+
+	status, body, headers = instance.request(http.MethodGet, editPath("NAV"), nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET edit form status = %d, want 200", status)
+	}
+	if strings.Contains(body, activeAdd) || !strings.Contains(body, inactiveAdd) {
+		t.Fatal("edit form highlights Add as the active page")
+	}
+	if !strings.Contains(body, inactiveIndex) {
+		t.Fatal("edit form does not leave Trackings inactive")
+	}
+	if got := headers.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control on edit form = %q, want no-store", got)
+	}
+}
+
+func TestOpaqueTrackingIDsUseQueryParameters(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   string
+	}{
+		{name: "dot", id: "."},
+		{name: "dot-dot", id: ".."},
+		{name: "slash", id: "NEW/ID"},
+		{name: "query-special", id: "A?B#C"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instance := newTestApp(t)
+			instance.create(tracker.Tracking{
+				ID: tc.id, Provider: tracker.ProviderUPS, Description: "Original",
+			})
+
+			status, body, _ := instance.request(http.MethodGet, editPath(tc.id), nil)
+			if status != http.StatusOK || !strings.Contains(body, `value="Original"`) {
+				t.Fatalf("GET edit form for %q = %d", tc.id, status)
+			}
+
+			token := instance.csrf(editPath(tc.id))
+			status, body, _ = instance.request(http.MethodPost, editPath(tc.id), url.Values{
+				"csrf_token":  {token},
+				"provider":    {"fedex"},
+				"tracking_id": {tc.id},
+				"description": {"Edited"},
+			})
+			if status != http.StatusSeeOther {
+				t.Fatalf("POST edit for %q = %d, want 303; body = %s", tc.id, status, body)
+			}
+			got, err := instance.store.Get(context.Background(), tc.id)
+			if err != nil || got.Description != "Edited" || got.Provider != tracker.ProviderFedEx {
+				t.Fatalf("tracking %q after edit = %+v, %v", tc.id, got, err)
+			}
+
+			status, body, _ = instance.request(http.MethodGet, "/", nil)
+			if status != http.StatusOK || !strings.Contains(body, "/edit?id=") {
+				t.Fatalf("index for %q does not use query-parameter edit links", tc.id)
+			}
+			if strings.Contains(body, `href="/edit/`) {
+				t.Fatalf("index for %q still uses path-segment edit links", tc.id)
+			}
+
+			token = instance.csrf("/")
+			status, body, _ = instance.request(http.MethodPost, deletePath(tc.id), url.Values{
+				"csrf_token": {token},
+			})
+			if status != http.StatusSeeOther {
+				t.Fatalf("POST delete for %q = %d, want 303; body = %s", tc.id, status, body)
+			}
+			if _, err := instance.store.Get(context.Background(), tc.id); !errors.Is(err, tracker.ErrNotFound) {
+				t.Fatalf("tracking %q still exists after delete: %v", tc.id, err)
+			}
+		})
+	}
+}
+
+type probeStore struct {
+	tracker.Store
+	mu      sync.Mutex
+	pingErr error
+	pings   int
+}
+
+func (s *probeStore) Ping(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pings++
+	return s.pingErr
+}
+
+func (s *probeStore) setPingError(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pingErr = err
+}
+
+func (s *probeStore) pingCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pings
+}
+
+type lockedBuffer struct {
+	mu      sync.Mutex
+	builder strings.Builder
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.builder.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.builder.String()
+}
+
+func TestHealthAndReadinessProbes(t *testing.T) {
+	store := &probeStore{pingErr: errors.New("database unavailable")}
+	logs := &lockedBuffer{}
+	handler, err := app.New(store, app.Options{
+		CSRFSecret: []byte("test-secret-that-is-not-used-in-production"),
+		Logger:     slog.New(slog.NewTextHandler(logs, nil)),
+	})
+	if err != nil {
+		t.Fatalf("app.New(): %v", err)
+	}
+	server := httptest.NewServer(handler.Handler())
+	defer server.Close()
+
+	get := func(path string) (int, string, http.Header) {
+		t.Helper()
+		resp, err := server.Client().Get(server.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read GET %s response: %v", path, err)
+		}
+		return resp.StatusCode, string(body), resp.Header
+	}
+
+	status, body, headers := get("/healthz")
+	if status != http.StatusOK || body != "ok\n" {
+		t.Fatalf("GET /healthz = %d, %q; want 200 and ok", status, body)
+	}
+	if headers.Get("Set-Cookie") != "" {
+		t.Fatal("GET /healthz set a cookie")
+	}
+	if store.pingCount() != 0 {
+		t.Fatal("GET /healthz touched the store")
+	}
+
+	status, body, headers = get("/readyz")
+	if status != http.StatusServiceUnavailable || !strings.Contains(body, "not ready") {
+		t.Fatalf("GET /readyz with failing store = %d, %q; want 503", status, body)
+	}
+	if headers.Get("Set-Cookie") != "" {
+		t.Fatal("GET /readyz set a cookie")
+	}
+	if store.pingCount() != 1 {
+		t.Fatalf("readyz ping count = %d, want 1", store.pingCount())
+	}
+
+	store.setPingError(nil)
+	status, body, _ = get("/readyz")
+	if status != http.StatusOK || body != "ok\n" {
+		t.Fatalf("GET /readyz with healthy store = %d, %q; want 200 and ok", status, body)
+	}
+	if store.pingCount() != 2 {
+		t.Fatalf("readyz ping count = %d, want 2", store.pingCount())
+	}
+
+	// A non-probe request is still access-logged, while probe requests are not.
+	status, _, _ = get("/static/app.js")
+	if status != http.StatusOK {
+		t.Fatalf("GET /static/app.js status = %d, want 200", status)
+	}
+	logged := logs.String()
+	if strings.Contains(logged, "/healthz") || strings.Contains(logged, "/readyz") {
+		t.Fatalf("probe requests were access-logged:\n%s", logged)
+	}
+	if !strings.Contains(logged, "path=/static/app.js") {
+		t.Fatalf("regular requests are missing from access logs:\n%s", logged)
 	}
 }
